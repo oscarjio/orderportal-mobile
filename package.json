@@ -1,6 +1,6 @@
 {
   "name": "orderportal-mobile",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Mobilapp för tidskrivning mot Projektportalen (Android via Capacitor)",
   "main": "www/index.html",
   "scripts": {

@@ -16,6 +16,8 @@ Desktopversionen finns i [orderportal](https://github.com/oscarjio/orderportal).
 
 Färdig apk finns under [Releases](https://github.com/oscarjio/orderportal-mobile/releases/latest). Ladda ner `OrderPortal-x.y.z.apk` på telefonen och tillåt installation från okända källor.
 
+**Uppgradera från 0.1.x eller 0.2.0:** avinstallera den gamla appen först. Äldre apk:er signerades med en ny slumpad nyckel vid varje bygge, så Android vägrar installera ovanpå dem ("Appen installerades inte"). Från 0.2.1 signeras alla byggen med samma nyckel (`android/app/orderportal-debug.keystore`), så senare versioner kan installeras som vanliga uppdateringar.
+
 Apk:n byggs automatiskt av GitHub Actions. Ny release skapas när en release publiceras på GitHub (Releases → Draft a new release) eller när en tagg som `v0.2.0` pushas.
 
 ## Inloggning (från 0.2.0)
