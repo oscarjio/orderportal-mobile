@@ -3,7 +3,6 @@
   'use strict';
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => [...document.querySelectorAll(s)];
-  const STORE_KEY = 'orderportal_auth_v1';
 
   // --- Toast ---
   function toast(msg, type = 'success', ms = 2500) {
@@ -19,8 +18,6 @@
   }
 
   // --- State ---
-  const digest = new DigestAuth();
-  const client = new PPClient(digest);
   let currentTab = 'time';
   let orders = [];
   let timeEntries = [];
@@ -63,6 +60,16 @@
     },
   };
 
+  const session = new PPSession(Storage);
+  const client = new PPClient(session);
+  let refreshTimer = null;
+
+  const STATUS_SV = { OPEN: 'Ny', ASSIGNED: 'Tilldelad', ACTIVE: 'Pågående', ONGOING: 'Pågående', WAITING: 'Väntande',
+    PAUSED: 'Väntande', DONE: 'Klar', COMPLETED: 'Klar', INVOICED: 'Fakturerad', CLOSED: 'Avslutad', CANCELLED: 'Makulerad' };
+  // Nya API:et: StatusName har ersatts av ProjectStatusCode.
+  const statusOf = (o) => o.StatusName || (o.ProjectStatusCode ? (STATUS_SV[String(o.ProjectStatusCode).toUpperCase()] || o.ProjectStatusCode) : '');
+  const isAuthError = (e) => e && (e.name === 'UnauthorizedError' || e.status === 401);
+
   // --- ISO week helpers ---
   const isoDate = (d) => d.toISOString().slice(0, 10);
   function addDays(iso, n) { const d = new Date(iso); d.setDate(d.getDate() + n); return isoDate(d); }
@@ -80,47 +87,68 @@
   }
 
   // --- Login ---
+  // Sessionen är en cookie på new-api.projektportalen.se. Vid start kontrolleras den med
+  // session/refresh, som också ger en ny CSRF-token.
   async function tryRestoreSession() {
-    const saved = await Storage.get(STORE_KEY);
-    if (!saved) return false;
+    if (!(await session.load())) return false;
     try {
-      digest.fromJSON(JSON.parse(saved));
-      if (!digest.ha1 || !digest.clientId) return false;
-      // Validera genom ett enkelt anrop
-      try {
-        await client._request('GET', '/authenticate');
-        return true;
-      } catch (e) {
-        console.warn('Sparad session ogiltig:', e.message);
-        return false;
-      }
-    } catch { return false; }
+      await session.refresh();
+      return true;
+    } catch (e) {
+      console.warn('Sparad session ogiltig:', e.message);
+      if (isAuthError(e)) await session.clear();
+      else showLoginError('Kunde inte nå Projektportalen: ' + e.message);
+      return false;
+    }
+  }
+
+  function showLoginError(msg) {
+    $('#loginErr').hidden = !msg;
+    $('#loginErr').textContent = msg || '';
+  }
+
+  function showLogin(msg) {
+    if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+    $('#viewApp').hidden = true;
+    $('#viewLogin').hidden = false;
+    showLoginError(msg);
+  }
+
+  // Anropas från felhanteringen: utgången session → tillbaka till inloggningen.
+  async function handleAuthError(e) {
+    if (!isAuthError(e)) return false;
+    await session.clear();
+    showLogin('Sessionen har gått ut. Logga in igen.');
+    return true;
   }
 
   $('#btnLogin').addEventListener('click', async () => {
-    const u = $('#loginUser').value.trim();
-    const p = $('#loginPass').value;
-    if (!u || !p) { $('#loginErr').hidden = false; $('#loginErr').textContent = 'Fyll i både användarnamn och lösenord'; return; }
+    const login = window.Capacitor?.Plugins?.PPLogin;
+    if (!login || !window.Capacitor.isNativePlatform?.()) {
+      showLoginError('Inloggningen fungerar bara i Android-appen.');
+      return;
+    }
     const btn = $('#btnLogin'); btn.disabled = true; btn.textContent = 'Loggar in...';
-    $('#loginErr').hidden = true;
+    showLoginError('');
     try {
-      await client.login(u, p);
-      await Storage.set(STORE_KEY, JSON.stringify(digest.toJSON()));
+      const { rotation } = await login.login();
+      await session.adopt(rotation);
+      await session.refresh();
       showApp();
     } catch (e) {
-      $('#loginErr').hidden = false; $('#loginErr').textContent = e.message || 'Inloggning misslyckades';
+      if (e?.code === 'CANCELLED') showLoginError('');
+      else showLoginError(e.message || 'Inloggningen misslyckades');
     } finally {
-      btn.disabled = false; btn.textContent = 'Logga in';
+      btn.disabled = false; btn.textContent = 'Logga in med Projektportalen';
     }
   });
 
   $('#btnLogout').addEventListener('click', async () => {
     if (!confirm('Logga ut?')) return;
-    await Storage.remove(STORE_KEY);
-    digest.clear();
-    $('#viewApp').hidden = true;
-    $('#viewLogin').hidden = false;
-    $('#loginPass').value = '';
+    await session.logoutServer();
+    await session.clear();
+    try { await window.Capacitor?.Plugins?.PPLogin?.clearSession(); } catch {}
+    showLogin('');
   });
 
   $('#btnRefresh').addEventListener('click', () => refreshCurrentTab());
@@ -128,10 +156,12 @@
   function showApp() {
     $('#viewLogin').hidden = true;
     $('#viewApp').hidden = false;
-    // Persist-session varje gång nc räknas upp
-    setInterval(async () => {
-      await Storage.set(STORE_KEY, JSON.stringify(digest.toJSON()));
-    }, 30000);
+    // Håll sessionen vid liv medan appen är öppen (CSRF-token gäller ca 15 min).
+    if (refreshTimer) clearInterval(refreshTimer);
+    refreshTimer = setInterval(() => {
+      if (document.visibilityState !== 'visible' || session.isFresh()) return;
+      session.refresh().catch(handleAuthError);
+    }, 60000);
     // Start: ladda tid
     loadTime();
     loadOrders().catch(e => console.warn('orders fail', e));
@@ -175,8 +205,9 @@
       for (let i = 0; i < responses.length; i++) {
         const d = responses[i];
         if (!d) continue;
+        // time-manage visar alla användare rollen får se – välj den inloggade.
         const users = d.AllUsersReportTime || [];
-        const me = users[0];
+        const me = users.find(u => Number(u.UserId) === session.userId) || (users.length === 1 ? users[0] : null);
         if (!me) continue;
         if (me.UserId) meId = me.UserId;
         meName = me.UserName || meName;
@@ -184,7 +215,8 @@
         for (const t of list) {
           const datum = String(t.Timestamp || t.Date || '').substring(0, 10);
           const qty = Number(t.Quantity || 0);
-          const name = String(t.TimeTypeName || '').trim();
+          // Tidkoder heter t.ex. "010 Arbetstid" – ta bort kodnumret före jämförelsen.
+          const name = String(t.TimeTypeName || '').trim().replace(/^\d+[\s.:-]*/, '');
           const isWork = (Number(t.TimeTypeId || 0) === 0 && !name)
                      || /^arbetstid/i.test(name)
                      || /^övertid/i.test(name)
@@ -205,7 +237,6 @@
           });
         }
       }
-      if (meId) digest.cachedUserId = meId;
       timeEntries = entries;
       dayStats = { work, addons };
 
@@ -245,6 +276,7 @@
       renderDayList();
     } catch (e) {
       console.error(e);
+      if (await handleAuthError(e)) return;
       toast('Kunde inte ladda tid: ' + e.message, 'error', 3500);
     }
   }
@@ -357,7 +389,11 @@
       const r = await client.listServiceOrders({ tabIndex: 8, endRow: 100 });
       orders = Array.isArray(r) ? r : (r?.Rows || r?.rows || r?.Data || []);
       renderOrders();
-    } catch (e) { console.warn(e); toast('Kunde inte ladda ordrar', 'error'); }
+    } catch (e) {
+      console.warn(e);
+      if (await handleAuthError(e)) return;
+      toast('Kunde inte ladda ordrar: ' + e.message, 'error');
+    }
   }
 
   $('#orderSearch').addEventListener('input', () => renderOrders());
@@ -377,7 +413,7 @@
         <div class="order-title">${o.ProjectName || '(utan beskrivning)'}</div>
         <div class="order-meta">
           <span>${o.CustomerName || ''}</span>
-          ${o.StatusName ? `<span>· ${o.StatusName}</span>` : ''}
+          ${statusOf(o) ? `<span>· ${statusOf(o)}</span>` : ''}
         </div>
       </div>`).join('') || '<div style="text-align:center;color:var(--text-dim);padding:40px 20px;">Inga ordrar</div>';
     list.querySelectorAll('.order-card').forEach(c => {
@@ -397,7 +433,7 @@
     $$('.tab-view').forEach(v => v.hidden = v.dataset.tab !== 'detail');
     currentTab = 'detail';
     $('#detailTitle').textContent = `${order.ProjectNumber || order.ProjectId} — ${order.ProjectName || ''}`;
-    $('#detailSubtitle').textContent = `${order.CustomerName || ''}${order.StatusName ? ' · ' + order.StatusName : ''}`;
+    $('#detailSubtitle').textContent = `${order.CustomerName || ''}${statusOf(order) ? ' · ' + statusOf(order) : ''}`;
     loadDetail(order);
   }
 
@@ -640,6 +676,7 @@
           tidkod: sel.value,
           timeTypeId: ttId,
           category: cat,
+          absenceTypeId: tt?.AbsenceTypeId,
           projectId: Number(pid),
           antal,
           text: $('#inpText').value,
@@ -649,6 +686,7 @@
       closeTimeModal();
       loadTime();
     } catch (e) {
+      if (await handleAuthError(e)) return;
       toast('Kunde inte spara: ' + e.message, 'error', 4000);
     }
   });

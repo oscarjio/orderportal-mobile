@@ -18,6 +18,12 @@ Färdig apk finns under [Releases](https://github.com/oscarjio/orderportal-mobil
 
 Apk:n byggs automatiskt av GitHub Actions. Ny release skapas när en release publiceras på GitHub (Releases → Draft a new release) eller när en tagg som `v0.2.0` pushas.
 
+## Inloggning (från 0.2.0)
+
+Projektportalen bytte i december 2026 till ett nytt API (`new-api.projektportalen.se`). Det gamla (`api-app3`, HTTP Digest) svarar inte längre, så version 0.1.x kan inte logga in.
+
+Från 0.2.0 öppnar **Logga in med Projektportalen** Projektportalens egen inloggningssida i appen. Du loggar in som på webben (Microsoft-konto eller BankID). När sessionen är aktiv tar appen över den: sessionscookien ligger kvar i telefonens WebView och CSRF-token förnyas automatiskt via `api/session/refresh`. Appen ser eller sparar aldrig ditt lösenord. **Logga ut** avslutar sessionen och rensar inloggningsfönstrets cookies och sparade konto.
+
 ## Kom igång
 
 Du behöver Node.js 18+ och Android Studio (med Android SDK).
@@ -26,6 +32,12 @@ Du behöver Node.js 18+ och Android Studio (med Android SDK).
 npm install
 npm run sync          # kopierar www/ till Android-projektet
 npm run open:android  # öppnar projektet i Android Studio
+```
+
+## Tester
+
+```bash
+npm test   # API-klienten mot ett simulerat new-api (påhittad data)
 ```
 
 ## Bygga APK
@@ -39,6 +51,7 @@ Den färdiga debug-APK:n hamnar under `android/app/build/outputs/apk/debug/`.
 
 ## Struktur
 
-- `www/` – själva appen (HTML, CSS, JS), inklusive Projektportalen-klient och HTTP Digest-autentisering
+- `www/` – själva appen (HTML, CSS, JS), inklusive Projektportalen-klienten (`pp-client.js`, session och CSRF)
+- `android/app/src/main/java/se/jio/orderportal/PPLogin*.java` – inloggningsfönstret (Capacitor-plugin)
 - `android/` – Capacitor-genererat Android-projekt
 - `capacitor.config.json` – app-id, namn och tillåtna domäner
