@@ -541,23 +541,33 @@
     const r = detailInvoices[row.dataset.type]?.[Number(row.dataset.idx)];
     if (!r) return;
     const native = window.Capacitor?.Plugins?.PPLogin;
+    const openLink = async (u) => { if (native) await native.openUrl({ url: u }); else window.open(u, '_blank'); };
+    const openB64 = async (b64) => {
+      const fileName = `Faktura-${String(r.InvoiceNumber || r.GivenNumber || r.InvoiceId).replace(/[^A-Za-z0-9_-]/g, '')}.pdf`;
+      if (native) { await native.openPdf({ base64: b64, fileName }); return; }
+      const bin = atob(b64); const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      window.open(URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' })), '_blank');
+    };
+    // Länkar till api.fortnox.se kräver Fortnox-nycklar och går inte att öppna.
+    const direct = [r.FileUrl, r.InvoiceFileUrl, r.SupplierInvoiceUrl]
+      .find(u => typeof u === 'string' && /^https:\/\//.test(u) && !/fortnox\.se/i.test(u));
     try {
-      // Länk direkt på raden (vanligt för leverantörsfakturor).
-      const link = [r.SupplierInvoiceUrl, r.FileUrl, r.InvoiceFileUrl].find(u => typeof u === 'string' && /^https:\/\//.test(u));
-      if (link) {
-        if (native) await native.openUrl({ url: link }); else window.open(link, '_blank');
+      if (row.dataset.type === 'supplier') {
+        if (r.IntegrationInformationId && r.GivenNumber != null) {
+          toast('Hämtar PDF...', 'info', 1500);
+          await openB64(await client.getSupplierInvoicePdf(r));
+        } else if (direct) {
+          await openLink(direct);
+        } else {
+          toast('Den här leverantörsfakturan har ingen PDF i appen – öppna den i Projektportalen', 'info', 3500);
+        }
         return;
       }
-      if (row.dataset.type !== 'customer') { toast('Den här leverantörsfakturan har ingen PDF i appen – öppna den i Projektportalen', 'info', 3500); return; }
+      // Kundfaktura: sparad PDF-fil (Azure) i första hand, annars Projektportalens PDF-anrop.
+      if (direct) { await openLink(direct); return; }
       toast('Hämtar PDF...', 'info', 1500);
-      const b64 = await client.getCustomerInvoicePdf(r.InvoiceId);
-      const fileName = `Faktura-${String(r.InvoiceNumber || r.InvoiceId).replace(/[^A-Za-z0-9_-]/g, '')}.pdf`;
-      if (native) await native.openPdf({ base64: b64, fileName });
-      else {
-        const bin = atob(b64); const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        window.open(URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' })), '_blank');
-      }
+      await openB64(await client.getCustomerInvoicePdf(r.InvoiceId));
     } catch (e) {
       if (await handleAuthError(e)) return;
       toast('Kunde inte öppna fakturan: ' + (e.message || e), 'error', 4000);

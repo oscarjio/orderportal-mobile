@@ -326,6 +326,23 @@
       return b64;
     }
 
+    /**
+     * Leverantörsfakturans PDF via Fortnox-integrationen:
+     * POST /integrations/clients/fortnox/supplierinvoices/pdf { FortnoxId, GivenNumber } → { Bytes: base64 }.
+     * (Radens SupplierInvoiceUrl pekar mot api.fortnox.se och kräver Fortnox-nycklar – går inte att öppna.)
+     */
+    async getSupplierInvoicePdf(row) {
+      const fortnoxId = Number(row && row.IntegrationInformationId);
+      const given = row && row.GivenNumber;
+      if (!fortnoxId || given == null || given === '') throw new Error('Fakturan saknar Fortnox-koppling');
+      const r = await this._request('POST', '/integrations/clients/fortnox/supplierinvoices/pdf', {
+        body: { FortnoxId: fortnoxId, GivenNumber: String(given) },
+      });
+      const b64 = String((r && (r.Bytes || r.FileContents)) || '').replace(/\s+/g, '');
+      if (!b64.startsWith('JVBER')) throw new Error('Svaret innehöll ingen PDF');
+      return b64;
+    }
+
     // -- Material / bilzoner --
     async getOrderMaterials(projectId) {
       const body = {

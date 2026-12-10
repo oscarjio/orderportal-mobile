@@ -46,6 +46,7 @@ function fakeApi() {
       if (u.pathname === '/api/actual-times/multiple') return res(200, { ok: true });
       if (u.pathname === '/api/project/project-invoices') return res(200, { Rows: [{ InvoiceId: 1, InvoiceNumber: '9001', Amount: 1250, PaidInFull: false }], TotalCount: 1 });
       if (u.pathname === '/api/project/project-supplier-invoices') return res(200, { Rows: [], TotalCount: 0 });
+      if (u.pathname === '/api/integrations/clients/fortnox/supplierinvoices/pdf') return res(200, { Bytes: 'JVBERi0xLjcK' });
       if (u.pathname === '/api/customer-invoices/1/pdf') return res(200, JSON.stringify('JVBERi0xLjQK'));
       return res(404, 'not found');
     },
@@ -152,4 +153,17 @@ test('fakturor: listor och kundfakturans PDF', async () => {
   const body = api.calls.find(x => x.path === '/api/project/project-invoices').body;
   assert.equal(body.ProjectId, '123');
   assert.equal(await c.getCustomerInvoicePdf(1), 'JVBERi0xLjQK');
+});
+
+test('leverantörsfakturans PDF via Fortnox-integrationen', async () => {
+  const api = fakeApi();
+  const w = load(api.fetch);
+  const s = new w.PPSession(memStore());
+  await s.adopt(rotation);
+  const c = new w.PPClient(s);
+  assert.equal(await c.getSupplierInvoicePdf({ IntegrationInformationId: 12, GivenNumber: 345 }), 'JVBERi0xLjcK');
+  const call = api.calls.find(x => x.path === '/api/integrations/clients/fortnox/supplierinvoices/pdf');
+  assert.deepEqual(call.body, { FortnoxId: 12, GivenNumber: '345' });
+  assert.ok(call.headers['X-CSRF-Token']);
+  await assert.rejects(c.getSupplierInvoicePdf({ SupplierInvoiceUrl: 'https://api.fortnox.se/3/supplierinvoices/1' }));
 });
