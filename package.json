@@ -1,13 +1,14 @@
 {
   "name": "orderportal-mobile",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Mobilapp för tidskrivning mot Projektportalen (Android via Capacitor)",
   "main": "www/index.html",
   "scripts": {
     "sync": "cap sync android",
     "open:android": "cap open android",
     "build:apk": "cd android && ./gradlew assembleDebug",
-    "build:apk-release": "cd android && ./gradlew assembleRelease"
+    "build:apk-release": "cd android && ./gradlew assembleRelease",
+    "test": "node --test test/pp-client.test.js"
   },
   "author": "Oscar Niklasson",
   "license": "UNLICENSED",

@@ -1,12 +1,29 @@
 /**
- * Browser-port av Projektportalen-klienten.
- * Använder direkt fetch() som på Android automatiskt routas genom
- * CapacitorHttp (bypass:ar CORS för native webview).
+ * Projektportalen-klient för mobilappen, mot nya API:et (new-api.projektportalen.se).
+ *
+ * Inloggning (sedan december 2026): Microsoft Entra eller BankID på Projektportalens egen
+ * sida, som ger en sessionscookie på new-api plus en CSRF-token. Token roteras via
+ * POST /api/session/refresh (ungefär var 15:e minut) och skickas som X-CSRF-Token på
+ * alla anrop som inte är GET. Gamla api-app3 med HTTP Digest finns inte längre.
+ *
+ * På Android går anropen via CapacitorHttp (native), som delar cookies med WebViewen
+ * där inloggningen gjordes. I en vanlig webbläsare används fetch med credentials.
  */
 (function (global) {
   'use strict';
 
-  const BASE = 'https://api-app3.projektportalen.se/api';
+  const API = 'https://new-api.projektportalen.se/api';
+  const APP_ORIGIN = 'https://new-app.projektportalen.se';
+  const SESSION_KEY = 'orderportal_session_v2';
+  const REFRESH_MARGIN_MS = 60 * 1000;
+
+  class UnauthorizedError extends Error {
+    constructor(message = 'Inte inloggad') {
+      super(message);
+      this.name = 'UnauthorizedError';
+      this.status = 401;
+    }
+  }
 
   function qs(obj) {
     if (!obj) return '';
@@ -18,187 +35,251 @@
     return parts.join('&');
   }
 
+  /** Svar kan vara dubbelkodad JSON (en sträng som innehåller JSON). */
+  function parseBody(text) {
+    if (text === undefined || text === null || text === '') return null;
+    let data = text;
+    for (let i = 0; i < 2 && typeof data === 'string'; i++) {
+      const t = data.trim();
+      if (!(t.startsWith('{') || t.startsWith('[') || t.startsWith('"'))) break;
+      try { data = JSON.parse(t); } catch { break; }
+    }
+    return data;
+  }
+
+  function nativeHttp() {
+    const C = global.Capacitor;
+    if (!C || typeof C.isNativePlatform !== 'function' || !C.isNativePlatform()) return null;
+    return (C.Plugins && C.Plugins.CapacitorHttp) || null;
+  }
+
+  function baseHeaders() {
+    return {
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'sv-SE,sv;q=0.9,en;q=0.8',
+      'languageId': '1',
+      // Samma ursprung som webbappen. Ignoreras av vanliga webbläsare (förbjuden header).
+      'Origin': APP_ORIGIN,
+      'Referer': APP_ORIGIN + '/',
+    };
+  }
+
+  /** Ett HTTP-anrop. Returnerar { status, text }. */
+  async function rawRequest(method, url, headers, body) {
+    const http = nativeHttp();
+    if (http) {
+      const opts = { method, url, headers, responseType: 'text' };
+      if (body !== undefined) opts.data = body;
+      const r = await http.request(opts);
+      const text = typeof r.data === 'string' ? r.data : (r.data == null ? '' : JSON.stringify(r.data));
+      return { status: r.status, text };
+    }
+    const init = { method, headers, credentials: 'include' };
+    if (body !== undefined) init.body = JSON.stringify(body);
+    const r = await fetch(url, init);
+    return { status: r.status, text: await r.text().catch(() => '') };
+  }
+
+  /** Håller CSRF-token och inloggad användare. Själva sessionen är cookien. */
+  class PPSession {
+    constructor(storage) {
+      this.storage = storage;
+      this.state = null;
+      this._refreshing = null;
+    }
+
+    get user() { return (this.state && this.state.loginUser) || null; }
+    get userId() { const u = this.user; return u ? Number(u.userId ?? u.UserId) || null : null; }
+    get clientId() { const u = this.user; return u ? Number(u.clientId ?? u.ClientId) || null : null; }
+    get displayName() {
+      const p = (this.state && this.state.profile) || {};
+      return p.FullName || p.Name || [p.FirstName, p.LastName].filter(Boolean).join(' ') || p.UserName || '';
+    }
+
+    async load() {
+      try {
+        const saved = await this.storage.get(SESSION_KEY);
+        this.state = saved ? JSON.parse(saved) : null;
+      } catch { this.state = null; }
+      return !!this.state;
+    }
+
+    async save() {
+      if (this.state) await this.storage.set(SESSION_KEY, JSON.stringify(this.state));
+    }
+
+    async clear() {
+      this.state = null;
+      await this.storage.remove(SESSION_KEY);
+    }
+
+    /** Ta över sessionen som Projektportalens webbapp skapade vid inloggningen. */
+    async adopt(rotation) {
+      const o = typeof rotation === 'string' ? JSON.parse(rotation) : rotation;
+      if (!o || !o.csrfToken || !o.loginUser) throw new Error('Inloggningen gav ingen session');
+      this.state = { csrfToken: o.csrfToken, expiresAt: o.expiresAt, loginUser: o.loginUser, profile: null };
+      await this.save();
+    }
+
+    isFresh() {
+      if (!this.state || !this.state.csrfToken) return false;
+      const exp = Date.parse(this.state.expiresAt || '');
+      return Number.isFinite(exp) && exp - Date.now() > REFRESH_MARGIN_MS;
+    }
+
+    /** POST /session/refresh: ny CSRF-token och utgångstid. Kastar UnauthorizedError om sessionen är slut. */
+    refresh() {
+      if (this._refreshing) return this._refreshing;
+      this._refreshing = (async () => {
+        try {
+          const r = await rawRequest('POST', `${API}/session/refresh`,
+            { ...baseHeaders(), 'Content-Type': 'application/json' }, {});
+          if (r.status === 401 || r.status === 403) throw new UnauthorizedError('Sessionen har gått ut – logga in igen');
+          if (r.status >= 400) throw new Error(`Kunde inte förnya sessionen (HTTP ${r.status})`);
+          const d = parseBody(r.text);
+          if (!d || !d.csrfToken) throw new UnauthorizedError('Sessionen har gått ut – logga in igen');
+          const prev = this.state || {};
+          this.state = {
+            csrfToken: d.csrfToken,
+            expiresAt: d.expiresAt,
+            loginUser: d.loginUser || prev.loginUser,
+            profile: d.loginUserProfile || prev.profile || null,
+          };
+          await this.save();
+          return this.state;
+        } finally {
+          this._refreshing = null;
+        }
+      })();
+      return this._refreshing;
+    }
+
+    async ensure() {
+      if (!this.state) throw new UnauthorizedError();
+      if (!this.isFresh()) await this.refresh();
+    }
+
+    /** Logga ut på servern (bästa försök). */
+    async logoutServer() {
+      if (!this.state || !this.state.csrfToken) return;
+      try {
+        await rawRequest('POST', `${API}/session/logout`,
+          { ...baseHeaders(), 'Content-Type': 'application/json', 'X-CSRF-Token': this.state.csrfToken }, {});
+      } catch {}
+    }
+  }
+
   class PPClient {
-    constructor(digestAuth) {
-      this.digestAuth = digestAuth || new DigestAuth();
-      this._nonceRefreshPromise = null;
+    constructor(session) {
+      this.session = session;
+      this._timeTypes = null;
     }
 
-    async _request(method, path, { body, query, skipAuth = false } = {}) {
+    async _request(method, path, { body, query } = {}) {
+      method = String(method).toUpperCase();
+      await this.session.ensure();
       const q = qs(query);
-      const pathWithQuery = q ? `${path}?${q}` : path;
-      const url = `${BASE}${pathWithQuery}`;
-      const authUri = '/api' + path; // utan query enligt verifierat format
-
-      const headers = {
-        'Accept': 'application/json, text/plain, */*',
-        'Accept-Language': 'sv-SE,sv;q=0.9,en;q=0.8',
-        'lang': 'sv',
-        'languageId': '1',
-        'client-timezone-offset': String(-new Date().getTimezoneOffset()),
-      };
-      let payload;
-      if (body !== undefined && body !== null) {
-        if (typeof body === 'object') {
+      const url = `${API}${path}${q ? '?' + q : ''}`;
+      const send = () => {
+        const headers = baseHeaders();
+        let payload;
+        if (method !== 'GET') {
           headers['Content-Type'] = 'application/json';
-          payload = JSON.stringify(body);
-        } else {
-          payload = body;
+          headers['X-CSRF-Token'] = this.session.state.csrfToken;
+          payload = body === undefined || body === null ? {} : body;
         }
-      }
-      if (method === 'POST' && payload === undefined) {
-        headers['Content-Length'] = '0';
-      }
+        return rawRequest(method, url, headers, payload);
+      };
 
-      if (!skipAuth && this.digestAuth.ha1) {
-        try {
-          headers['Authorization'] = await this.digestAuth.buildAuthorizationHeader(method, authUri);
-        } catch {}
+      let r = await send();
+      // Utgången session eller roterad CSRF-token: förnya en gång och försök igen.
+      if (r.status === 401 || (r.status === 403 && /csrf/i.test(r.text || ''))) {
+        await this.session.refresh();
+        r = await send();
       }
-
-      let resp = await fetch(url, { method, headers, body: payload });
-
-      if (!skipAuth && resp.status === 401) {
-        const chal = resp.headers.get('www-authenticate');
-        if (chal) {
-          this.digestAuth.setChallenge(chal);
-          headers['Authorization'] = await this.digestAuth.buildAuthorizationHeader(method, authUri);
-          resp = await fetch(url, { method, headers, body: payload });
-        } else {
-          // Försök nonce-refresh via /authenticate
-          const txt = await resp.text().catch(() => '');
-          if (/nonce.*(validate|fail|expire|invalid)/i.test(txt)) {
-            if (!this._nonceRefreshPromise) {
-              this._nonceRefreshPromise = (async () => {
-                try {
-                  const r = await fetch(`${BASE}/authenticate`, { method: 'GET', headers: { Accept: 'application/json' } });
-                  const chal2 = r.headers.get('www-authenticate');
-                  if (chal2) this.digestAuth.setChallenge(chal2);
-                } finally {
-                  setTimeout(() => { this._nonceRefreshPromise = null; }, 100);
-                }
-              })();
-            }
-            await this._nonceRefreshPromise;
-            headers['Authorization'] = await this.digestAuth.buildAuthorizationHeader(method, authUri);
-            resp = await fetch(url, { method, headers, body: payload });
-          }
-        }
-      }
-
-      if (resp.status === 204) return null;
-      if (resp.status >= 400) {
-        const txt = await resp.text().catch(() => '');
-        throw new Error(`HTTP ${resp.status}: ${(txt||'').substring(0,200)}`);
-      }
-      const ctype = resp.headers.get('content-type') || '';
-      if (ctype.includes('application/json')) {
-        try { return await resp.json(); } catch { return null; }
-      }
-      const t = await resp.text().catch(() => '');
-      try { return JSON.parse(t); } catch { return t; }
+      if (r.status === 401) throw new UnauthorizedError('Sessionen har gått ut – logga in igen');
+      if (r.status === 204) return null;
+      if (r.status >= 400) throw new Error(`HTTP ${r.status}: ${String(r.text || '').substring(0, 200)}`);
+      return parseBody(r.text);
     }
-
-    // -- AUTH --
-    async login(username, password) {
-      // Steg 1: Hämta clientId via users-client (prova flera pw-former)
-      const pwHash = await __digestSha256Hex(password);
-      const pwHA1 = await __digestSha256Hex(`${username}:ProjectPortal:${password}`);
-      const candidates = [pwHA1, pwHash, password];
-      let clientId = null;
-      for (const cand of candidates) {
-        try {
-          const url = `${BASE}/users-client?${qs({ username, password: cand })}`;
-          const r = await fetch(url, { method: 'GET', headers: { Accept: 'application/json' } });
-          if (!r.ok) continue;
-          const data = await r.json().catch(() => null);
-          if (Array.isArray(data) && data.length) {
-            clientId = data[0].ClientId ?? data[0].Id ?? data[0].clientId;
-            if (clientId) break;
-          } else if (data && typeof data === 'object') {
-            clientId = data.ClientId ?? data.clientId ?? data.DefaultClientId ?? data.Clients?.[0]?.ClientId;
-            if (clientId) break;
-          }
-        } catch {}
-      }
-      if (!clientId) throw new Error('Kunde inte hitta clientId — kontrollera användarnamn/lösenord');
-
-      // Steg 2: /authenticate för challenge
-      const chalResp = await fetch(`${BASE}/authenticate`, { method: 'GET', headers: { Accept: 'application/json' } });
-      if (chalResp.status === 401 || chalResp.status === 204) {
-        const chal = chalResp.headers.get('www-authenticate');
-        if (!chal) throw new Error('Inget challenge-header');
-        this.digestAuth.setChallenge(chal);
-      }
-
-      // Steg 3: Sätt credentials och validera
-      await this.digestAuth.setCredentials(username, password);
-      this.digestAuth.clientId = clientId;
-
-      const result = await this._request('GET', '/authenticate');
-      // Spara ev. uppdaterat clientId/role från respons
-      if (result && typeof result === 'object') {
-        const cid = result.ClientId ?? result.clientId ?? result.CurrentClientId ?? result.Client?.Id;
-        if (cid) this.digestAuth.clientId = cid;
-        const role = result.RoleCode ?? result.Role;
-        if (role) this.digestAuth.role = role;
-      }
-      return result;
-    }
-
-    logout() { this.digestAuth.clear(); }
 
     // -- Tid --
     async getTimeWeek(startDate, endDate) {
-      const raw = await this._request('GET', '/time-manage', {
+      const data = await this._request('GET', '/time-manage', {
         query: { StartDate: startDate, EndDate: endDate, ShowSevenDays: true }
       });
-      let data = raw;
-      if (typeof data === 'string') { try { data = JSON.parse(data); } catch {} }
+      await this._nameTimeTypes(data);
       return data;
     }
 
-    async createTime({ datum, tidkod, timeTypeId, category, userId, projectId, antal, text }) {
-      const uid = Number(userId) || Number(this.digestAuth.cachedUserId);
-      if (!uid) throw new Error('UserId saknas — gå in i Tid-fliken först så hämtas det');
-      const code = String(tidkod || '').substring(0, 3);
-      const baseBatch = {
+    /** Nya API:et skickar bara TimeTypeId på tidraderna – fyll i namnet från tidkoderna. */
+    async _nameTimeTypes(data) {
+      let list = [];
+      try { list = await this.getTimeTypes(); } catch { return; }
+      const byId = new Map(list.map((t) => [Number(t.TimeTypeId), t.Name]));
+      for (const u of (data && data.AllUsersReportTime) || []) {
+        for (const k of ['UserActualTimeList', 'UserClaimsTimeList']) {
+          for (const r of u[k] || []) {
+            if (!r.TimeTypeName && Number(r.TimeTypeId) > 0 && byId.has(Number(r.TimeTypeId))) {
+              r.TimeTypeName = byId.get(Number(r.TimeTypeId));
+            }
+          }
+        }
+      }
+    }
+
+    async _projectTaskId(projectId) {
+      try {
+        const tasks = await this._request('GET', `/${encodeURIComponent(projectId)}/tasks-deviations/report-time`);
+        const first = Array.isArray(tasks) ? tasks.find(t => t.ProjectTaskId) : null;
+        return first ? Number(first.ProjectTaskId) : 0;
+      } catch { return 0; }
+    }
+
+    /**
+     * Ny tidrad via POST /actual-times/multiple. Format enligt nya webbappens kod:
+     * arbetstid → ActualTimeRequests, ersättning → ClaimsTimeRequests, frånvaro → AbsenceTimeRequests.
+     */
+    async createTime({ datum, timeTypeId, category, absenceTypeId, projectId, antal, text }) {
+      const uid = this.session.userId;
+      if (!uid) throw new Error('Inloggad användare saknas – logga in igen');
+      const qty = Number(antal) || 0;
+      const ttId = timeTypeId != null ? Number(timeTypeId) : 0;
+      const pid = Number(projectId) || 0;
+      const body = {
         ActualTimeRequests: [], AbsenceTimeRequests: [], ClaimsTimeRequests: [],
         DeletedActualTimeIds: [], DeletedAbsenceTimeIds: [], DeletedClaimsTimeIds: [],
         UserId: uid, Timestamp: datum,
       };
-      const pid = Number(projectId);
-      const ttId = timeTypeId != null ? Number(timeTypeId) : 0;
-
-      if (category === 'actual' || (!category && ['010','011','030','031'].includes(code))) {
-        const body = { ...baseBatch, ActualTimeRequests: [{
-          ProjectId: pid, ProjectTaskId: 0, TimeTypeId: ttId,
-          Billable: true, DeviationId: 0, Quantity: Number(antal) || 0,
-          InvoiceQuantity: Number(antal) || 0, Comment: text || '', InvoiceAble: true,
-        }] };
-        return this._request('POST', '/actual-times/multiple', { body });
+      if (category === 'absence') {
+        const absId = Number(absenceTypeId) || 0;
+        if (!absId) throw new Error('Tidkoden saknar frånvarotyp');
+        body.AbsenceTimeRequests.push({ AbsenceId: 0, AbsenceTypeId: absId, Quantity: qty, Comment: text || '' });
+      } else if (category === 'claims') {
+        if (!pid) throw new Error('Välj en order');
+        body.ClaimsTimeRequests.push({
+          ProjectId: pid, ClaimsTimeId: 0, TimeTypeId: ttId,
+          Quantity: qty, InvoiceQuantity: qty, InvoiceAble: true, Comment: text || '',
+        });
+      } else {
+        if (!pid) throw new Error('Välj en order');
+        body.ActualTimeRequests.push({
+          ActualTimeId: 0, ProjectId: pid, ProjectTaskId: await this._projectTaskId(pid),
+          TimeTypeId: ttId, Billable: true, DeviationId: 0,
+          Quantity: qty, InvoiceQuantity: qty, Comment: text || '', InvoiceAble: true,
+        });
       }
-      if (category === 'claims' || code === '020') {
-        const body = { ...baseBatch, ClaimsTimeRequests: [{
-          ProjectId: pid, ProjectTaskId: 0, TimeTypeId: ttId || 20,
-          Quantity: Number(antal) || 0, Comment: text || '',
-        }] };
-        return this._request('POST', '/actual-times/multiple', { body });
-      }
-      if (category === 'absence' || ['040','050','060'].includes(code)) {
-        const absMap = { '040': 1, '050': 2, '060': 3 };
-        const body = { ...baseBatch, AbsenceTimeRequests: [{
-          AbsenceTypeId: absMap[code] || 0, TimeTypeId: ttId || undefined,
-          Hours: Number(antal) || 0, Quantity: Number(antal) || 0, Comment: text || '',
-        }] };
-        return this._request('POST', '/actual-times/multiple', { body });
-      }
-      throw new Error('Okänd tidkod: ' + tidkod);
+      return this._request('POST', '/actual-times/multiple', { body });
     }
 
     async getTimeTypes() {
-      const data = await this._request('GET', '/time-types/client');
-      return Array.isArray(data) ? data : [];
+      // Cacha löftet så att samtidiga anrop (fem veckor laddas parallellt) delar ett anrop.
+      if (!this._timeTypes) {
+        this._timeTypes = this._request('GET', '/time-types/client')
+          .then((data) => (Array.isArray(data) ? data : []))
+          .catch((e) => { this._timeTypes = null; throw e; });
+      }
+      return this._timeTypes;
     }
 
     // -- Ordrar --
@@ -215,7 +296,7 @@
     }
 
     // -- Material / bilzoner --
-    async getOrderMaterials(projectId, { skipFallback = true } = {}) {
+    async getOrderMaterials(projectId) {
       const body = {
         StartRow: 0, EndRow: 200, ProjectId: String(projectId),
         FilterModel: {}, SortModel: [], RowGroupCols: [], ValueCols: [],
@@ -228,8 +309,8 @@
 
     async searchSnabbvalArticles({ articleGroupId = 7122, top = 50, keyword = '' } = {}) {
       const query = {
-        ClientId: this.digestAuth.clientId,
-        UserId: this.digestAuth.cachedUserId || 0,
+        ClientId: this.session.clientId,
+        UserId: this.session.userId || 0,
         Keyword: keyword, Top: top, PageIndex: 1,
         ArticleGroupId: articleGroupId, ShowCost: true, PriceListId: 0,
       };
@@ -246,13 +327,12 @@
           this._projectPriceLists.set(String(projectId), plId);
         } catch {}
       }
-      return this._request('GET', `/articles/${encodeURIComponent(articleId)}/salesprice/${Number(plId)||0}/0`);
+      return this._request('GET', `/articles/${encodeURIComponent(articleId)}/salesprice/${Number(plId) || 0}/0`);
     }
 
-    async addMaterial({ projectId, articleId, articleNumber, benamning, antal, enhet, prisPerEnhet, materialUnitId, purchasePrice, discount }) {
-      const uid = Number(this.digestAuth.cachedUserId);
-      if (!uid) throw new Error('UserId saknas — öppna Tid-fliken först');
-      // Auto-resolva ProjectTaskId
+    async addMaterial({ projectId, articleId, articleNumber, benamning, antal, prisPerEnhet, materialUnitId, purchasePrice, discount }) {
+      const uid = this.session.userId;
+      if (!uid) throw new Error('Inloggad användare saknas – logga in igen');
       let ptId = 0, tType = 1;
       try {
         const tasks = await this._request('GET', `/${encodeURIComponent(projectId)}/tasks-deviations/materials`);
@@ -269,6 +349,7 @@
           ArticleId: Number(articleId) || 0,
           InvoiceAble: true,
           ArticleNumber: articleNumber || '',
+          Comment: '',
           Discount: Number(discount) || 0,
           CreateDate: new Date().toISOString().slice(0, 10),
           ReportQty: qty, ReportInvoiceQty: qty, BudgetQty: qty,
@@ -283,5 +364,7 @@
     }
   }
 
+  global.PPSession = PPSession;
   global.PPClient = PPClient;
+  global.UnauthorizedError = UnauthorizedError;
 })(window);
