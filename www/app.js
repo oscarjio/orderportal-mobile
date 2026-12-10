@@ -68,6 +68,8 @@
     PAUSED: 'Väntande', DONE: 'Klar', COMPLETED: 'Klar', INVOICED: 'Fakturerad', CLOSED: 'Avslutad', CANCELLED: 'Makulerad' };
   // Nya API:et: StatusName har ersatts av ProjectStatusCode.
   const statusOf = (o) => o.StatusName || (o.ProjectStatusCode ? (STATUS_SV[String(o.ProjectStatusCode).toUpperCase()] || o.ProjectStatusCode) : '');
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmtKr = (n) => (Number(n) || 0).toLocaleString('sv-SE', { minimumFractionDigits: 0, maximumFractionDigits: 2 }) + ' kr';
   const isAuthError = (e) => e && (e.name === 'UnauthorizedError' || e.status === 401);
 
   // --- ISO week helpers ---
@@ -429,6 +431,9 @@
   async function openDetail(order) {
     currentDetailOrder = order;
     currentDetailTab = 'time';
+    $$('#detailTabs .tab').forEach(x => x.classList.toggle('active', x.dataset.dtab === 'time'));
+    $$('.detail-panel').forEach(p => p.hidden = p.dataset.dpanel !== 'time');
+    $('#btnDetailAction').style.display = '';
     $('#pageTitle').textContent = 'Order';
     $$('.tab-view').forEach(v => v.hidden = v.dataset.tab !== 'detail');
     currentTab = 'detail';
@@ -450,9 +455,11 @@
     currentDetailTab = t.dataset.dtab;
     $$('#detailTabs .tab').forEach(x => x.classList.toggle('active', x === t));
     $$('.detail-panel').forEach(p => p.hidden = p.dataset.dpanel !== currentDetailTab);
+    $('#btnDetailAction').style.display = currentDetailTab === 'invoice' ? 'none' : '';
   }));
 
   async function loadDetail(order) {
+    loadInvoices(order);
     $('#detailTimePanel').innerHTML = '<div style="padding:40px 20px;text-align:center;color:var(--text-dim);">Laddar...</div>';
     $('#detailMaterialPanel').innerHTML = '<div style="padding:40px 20px;text-align:center;color:var(--text-dim);">Laddar...</div>';
     try {
@@ -491,6 +498,71 @@
       toast('Fel vid laddning: ' + e.message, 'error');
     }
   }
+
+  // --- FAKTUROR (bara läsning) ---
+  let detailInvoices = { customer: [], supplier: [] };
+  const emptyMsg = (t) => `<div style="padding:24px 20px;text-align:center;color:var(--text-dim);">${t}</div>`;
+
+  async function loadInvoices(order) {
+    const panel = $('#detailInvoicePanel');
+    panel.innerHTML = emptyMsg('Laddar fakturor...');
+    detailInvoices = { customer: [], supplier: [] };
+    const [cust, supp] = await Promise.all([
+      client.getOrderCustomerInvoices(order.ProjectId).catch(e => e),
+      client.getOrderSupplierInvoices(order.ProjectId).catch(e => e),
+    ]);
+    if (currentDetailOrder !== order) return;
+    if (isAuthError(cust) || isAuthError(supp)) { await handleAuthError(isAuthError(cust) ? cust : supp); return; }
+    const section = (title, rows, type) => {
+      if (rows instanceof Error) return `<div class="invoice-section">${esc(title)}</div>` + emptyMsg('Kunde inte hämta: ' + esc(rows.message));
+      detailInvoices[type] = rows;
+      const items = rows.map((r, i) => {
+        const date = String(r.InvoiceDate || '').substring(0, 10);
+        const due = String(r.DueDate || '').substring(0, 10);
+        const paid = r.PaidInFull ? 'Betald' : 'Obetald';
+        return `<div class="entry-row invoice-row" data-type="${type}" data-idx="${i}">
+          <div class="entry-main">
+            <div class="entry-title">${esc(r.InvoiceNumber || r.GivenNumber || r.InvoiceId)} · ${esc(r.Name || r.SupplierName || r.CustomerName || '')}</div>
+            <div class="entry-meta">${esc(date)}${due ? ' · förfaller ' + esc(due) : ''} · ${paid}</div>
+          </div>
+          <div class="entry-qty">${esc(fmtKr(r.Amount ?? r.TotalAmount ?? r.Total))}</div>
+        </div>`;
+      }).join('');
+      return `<div class="invoice-section">${esc(title)} (${rows.length})</div>` + (items ? `<div class="day-group">${items}</div>` : emptyMsg('Inga'));
+    };
+    panel.innerHTML = section('Kundfakturor', cust, 'customer') + section('Leverantörsfakturor', supp, 'supplier');
+    $('#detailTabs .tab[data-dtab="invoice"]').textContent =
+      `Fakturor${Array.isArray(cust) && Array.isArray(supp) ? ` (${cust.length + supp.length})` : ''}`;
+  }
+
+  $('#detailInvoicePanel').addEventListener('click', async (ev) => {
+    const row = ev.target.closest('.invoice-row');
+    if (!row) return;
+    const r = detailInvoices[row.dataset.type]?.[Number(row.dataset.idx)];
+    if (!r) return;
+    const native = window.Capacitor?.Plugins?.PPLogin;
+    try {
+      // Länk direkt på raden (vanligt för leverantörsfakturor).
+      const link = [r.SupplierInvoiceUrl, r.FileUrl, r.InvoiceFileUrl].find(u => typeof u === 'string' && /^https:\/\//.test(u));
+      if (link) {
+        if (native) await native.openUrl({ url: link }); else window.open(link, '_blank');
+        return;
+      }
+      if (row.dataset.type !== 'customer') { toast('Den här leverantörsfakturan har ingen PDF i appen – öppna den i Projektportalen', 'info', 3500); return; }
+      toast('Hämtar PDF...', 'info', 1500);
+      const b64 = await client.getCustomerInvoicePdf(r.InvoiceId);
+      const fileName = `Faktura-${String(r.InvoiceNumber || r.InvoiceId).replace(/[^A-Za-z0-9_-]/g, '')}.pdf`;
+      if (native) await native.openPdf({ base64: b64, fileName });
+      else {
+        const bin = atob(b64); const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        window.open(URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' })), '_blank');
+      }
+    } catch (e) {
+      if (await handleAuthError(e)) return;
+      toast('Kunde inte öppna fakturan: ' + (e.message || e), 'error', 4000);
+    }
+  });
 
   $('#btnDetailAction').addEventListener('click', () => {
     // Öppna tidskrivning med förifyllt projekt

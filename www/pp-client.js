@@ -295,6 +295,37 @@
       return this._request('GET', `/projects/${encodeURIComponent(id)}`);
     }
 
+    // -- Fakturor (bara läsning) --
+    _invoiceListBody(projectId) {
+      return {
+        startRow: 0, endRow: 100, rowGroupCols: [], valueCols: [], pivotCols: [],
+        pivotMode: false, groupKeys: [], filterModel: {}, sortModel: [],
+        ProjectId: String(projectId), Keyword: '',
+      };
+    }
+
+    /** Kundfakturor på en order: POST /project/project-invoices → { Rows } */
+    async getOrderCustomerInvoices(projectId) {
+      const r = await this._request('POST', '/project/project-invoices', { body: this._invoiceListBody(projectId) });
+      return Array.isArray(r) ? r : (r?.Rows || r?.rows || []);
+    }
+
+    /** Leverantörsfakturor på en order: POST /project/project-supplier-invoices → { Rows } */
+    async getOrderSupplierInvoices(projectId) {
+      const r = await this._request('POST', '/project/project-supplier-invoices', { body: this._invoiceListBody(projectId) });
+      return Array.isArray(r) ? r : (r?.Rows || r?.rows || []);
+    }
+
+    /** Kundfakturans PDF: GET /customer-invoices/{id}/pdf → base64-sträng (ibland i ett objekt). */
+    async getCustomerInvoicePdf(invoiceId) {
+      const r = await this._request('GET', `/customer-invoices/${encodeURIComponent(invoiceId)}/pdf`);
+      let b64 = typeof r === 'string' ? r
+        : (r && (r.Bytes || r.FileContents || r.Content || r.Data || r.Base64 || r.Pdf)) || '';
+      b64 = String(b64).replace(/^data:application\/pdf;base64,/, '').replace(/\s+/g, '');
+      if (!b64 || !b64.startsWith('JVBER')) throw new Error('Svaret innehöll ingen PDF');
+      return b64;
+    }
+
     // -- Material / bilzoner --
     async getOrderMaterials(projectId) {
       const body = {

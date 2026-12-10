@@ -44,6 +44,9 @@ function fakeApi() {
         { UserId: 42, UserName: 'Test', UserActualTimeList: [{ ActualTimeId: 1, TimeTypeId: 5, Quantity: 1, Timestamp: '2026-12-07' }] }] })));
       if (/tasks-deviations\/report-time$/.test(u.pathname)) return res(200, [{ ProjectTaskId: 555 }]);
       if (u.pathname === '/api/actual-times/multiple') return res(200, { ok: true });
+      if (u.pathname === '/api/project/project-invoices') return res(200, { Rows: [{ InvoiceId: 1, InvoiceNumber: '9001', Amount: 1250, PaidInFull: false }], TotalCount: 1 });
+      if (u.pathname === '/api/project/project-supplier-invoices') return res(200, { Rows: [], TotalCount: 0 });
+      if (u.pathname === '/api/customer-invoices/1/pdf') return res(200, JSON.stringify('JVBERi0xLjQK'));
       return res(404, 'not found');
     },
   };
@@ -134,4 +137,19 @@ test('session sparas och läses tillbaka', async () => {
   assert.equal(s2.userId, 42);
   await s2.clear();
   assert.equal(await new w.PPSession(store).load(), false);
+});
+
+test('fakturor: listor och kundfakturans PDF', async () => {
+  const api = fakeApi();
+  const w = load(api.fetch);
+  const s = new w.PPSession(memStore());
+  await s.adopt(rotation);
+  const c = new w.PPClient(s);
+  const cust = await c.getOrderCustomerInvoices(123);
+  assert.equal(cust.length, 1);
+  assert.equal(cust[0].InvoiceNumber, '9001');
+  assert.equal((await c.getOrderSupplierInvoices(123)).length, 0);
+  const body = api.calls.find(x => x.path === '/api/project/project-invoices').body;
+  assert.equal(body.ProjectId, '123');
+  assert.equal(await c.getCustomerInvoicePdf(1), 'JVBERi0xLjQK');
 });

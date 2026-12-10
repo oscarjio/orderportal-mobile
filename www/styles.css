@@ -302,3 +302,6 @@ html, body {
 }
 .toast.error { background: var(--danger); }
 .toast.info { background: var(--accent); }
+
+.invoice-section { padding: 14px 16px 6px; font-size: 12px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--text-dim); }
+.invoice-row { cursor: pointer; }
