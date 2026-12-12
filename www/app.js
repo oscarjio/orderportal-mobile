@@ -21,7 +21,7 @@
   let currentTab = 'time';
   let orders = [];
   let timeEntries = [];
-  let dayStats = { work: {}, addons: {} };
+  let dayStats = { work: {}, absence: {}, addons: {} };
   let selectedDay = null;
   let calViewDate = new Date();
   let timeTypes = [];
@@ -202,7 +202,7 @@
         client.getTimeWeek(s.monday, s.sunday).catch(() => null)
       ));
       const entries = [];
-      const work = {}, addons = {};
+      const work = {}, absence = {}, addons = {};
       let meId = null, meName = '';
       for (let i = 0; i < responses.length; i++) {
         const d = responses[i];
@@ -238,9 +238,24 @@
             kind: isWork ? 'arbete' : 'tillägg',
           });
         }
+        // Frånvaro (komp, semester, sjuk …) kommer i en egen lista och räknas in i dagens timmar.
+        for (const a of me.UserAbsenceTimeList || []) {
+          const datum = String(a.Timestamp || a.ReportDate || a.Date || '').substring(0, 10);
+          const qty = Number(a.Quantity || 0);
+          if (!datum || datum.startsWith('0001-')) continue;
+          if (qty > 0) absence[datum] = (absence[datum] || 0) + qty;
+          entries.push({
+            id: 'f_' + (a.ActualTimeId || Math.random()),
+            datum, antal: qty,
+            tidkod: a.AbsenceTypeName || 'Frånvaro',
+            order: '', projectId: null, projekt: '',
+            text: a.Comment || '',
+            kind: 'frånvaro',
+          });
+        }
       }
       timeEntries = entries;
-      dayStats = { work, addons };
+      dayStats = { work, absence, addons };
 
       // Bilzoner
       const pids = new Set();
@@ -273,7 +288,7 @@
           }
         }
       }
-      dayStats = { work, addons };
+      dayStats = { work, absence, addons };
       renderMiniCal();
       renderDayList();
     } catch (e) {
@@ -307,7 +322,8 @@
       for (let i = 0; i < 7; i++) {
         const d = addDays(wk.iso, i);
         const isWeekend = i >= 5;
-        const hrs = dayStats.work[d] || 0;
+        // 7 h arbete + 1 h komp = full dag
+        const hrs = (dayStats.work[d] || 0) + (dayStats.absence?.[d] || 0);
         const adds = dayStats.addons[d] || 0;
         const target = isWeekend ? 0 : 8;
         const ok = !isWeekend && hrs >= target;
@@ -364,7 +380,7 @@
         ${entries.map(e => `
           <div class="entry-row" data-entry-id="${e.id}">
             <div class="entry-main">
-              <div class="entry-title">${e.tidkod || '(okänt)'}${e.kind === 'bilzon' ? '<span class="entry-badge">BILZON</span>' : ''}</div>
+              <div class="entry-title">${e.tidkod || '(okänt)'}${e.kind === 'bilzon' ? '<span class="entry-badge">BILZON</span>' : ''}${e.kind === 'frånvaro' ? '<span class="entry-badge">FRÅNVARO</span>' : ''}</div>
               <div class="entry-meta">${e.order}${e.projekt ? ' · ' + e.projekt : ''}${e.text ? ' · ' + e.text : ''}</div>
             </div>
             <div class="entry-qty ${e.kind === 'bilzon' ? 'bilzon' : ''}">${e.antal}${e.kind !== 'bilzon' ? 'h' : ''}</div>
